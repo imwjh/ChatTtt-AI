@@ -114,7 +114,11 @@ class ChatTttServiceError implements Exception {
 ///
 /// 媒体本体以 dataURI 随消息附带，服务端只在内存中转，双方各自把本体存本地。
 class ChatTttService {
-  ChatTttService._();
+  ChatTttService._() {
+    _unpromptedController = StreamController<ChatTttServerMessage>.broadcast(
+      onListen: _scheduleUnpromptedBacklogFlush,
+    );
+  }
 
   static ChatTttService? _instance;
 
@@ -131,14 +135,21 @@ class ChatTttService {
   ChatTttServiceError? _unclaimedError;
 
   /// 没有对应请求的助手消息（后台主动发来 / 上一轮请求结束后才到）。
-  final StreamController<ChatTttServerMessage> _unpromptedController =
-      StreamController<ChatTttServerMessage>.broadcast();
+  late final StreamController<ChatTttServerMessage> _unpromptedController;
+
+  /// 页面尚未订阅时暂存的消息（冷启动竞态），订阅后按顺序补发。
+  final List<ChatTttServerMessage> _unpromptedBacklog =
+      <ChatTttServerMessage>[];
+  bool _unpromptedFlushScheduled = false;
 
   /// 已交付的时间水位（持久化），用于冷启动 / 重连后补收后台回复。
   int _lastSeenAt = 0;
 
-  /// 已交付消息 id（按到达顺序，最多保留 512 条），防止重放造成重复气泡。
+  /// 已交付消息 key（按到达顺序，最多保留 512 条），防止重放造成重复气泡。
   final LinkedHashSet<String> _seenMessageIds = LinkedHashSet<String>();
+
+  /// 主动推送处理失败的消息 key：即使水位被后续消息推进，重连补收仍按 key 放行。
+  final LinkedHashSet<String> _retryMessageKeys = LinkedHashSet<String>();
 
   final StreamController<ChatTttServerMessage> _messageController =
       StreamController<ChatTttServerMessage>.broadcast();
@@ -236,7 +247,7 @@ class ChatTttService {
       final message = ChatTttServerMessage.fromJson(
         Map<String, dynamic>.from(raw),
       );
-      if (!_acceptMessage(message)) return;
+      if (!_markSeen(message)) return;
       _messageController.add(message);
       _deliverAssistantMessage(message);
     });
@@ -253,8 +264,9 @@ class ChatTttService {
           Map<String, dynamic>.from(item),
         );
         if (message.isFromUser) continue;
-        if (message.at <= _lastSeenAt) continue;
-        if (!_acceptMessage(message)) continue;
+        final retrying = _retryMessageKeys.contains(_messageKey(message));
+        if (!retrying && message.at <= _lastSeenAt) continue;
+        if (!_markSeen(message)) continue;
         missed.add(message);
       }
       missed.sort((a, b) => a.at.compareTo(b.at));
@@ -264,6 +276,8 @@ class ChatTttService {
         // 更早的历史消息只作为未配对消息追加，不能冒充本轮的答案。
         final waiter = _takeWaiterFor(message.at);
         if (waiter != null) {
+          _retryMessageKeys.remove(_messageKey(message));
+          _advanceWatermark(message.at);
           waiter.complete(message);
         } else {
           _emitUnprompted(message);
@@ -321,23 +335,43 @@ class ChatTttService {
     }
   }
 
-  /// 记录消息 id 与时间水位；返回 false 表示这条消息已经交付过。
-  ///
-  /// 只对助手消息做去重与水位推进，用户自己的消息不参与补收。
-  bool _acceptMessage(ChatTttServerMessage message) {
+  String _messageKey(ChatTttServerMessage message) {
     final id = message.id;
-    if (id != null && id.isNotEmpty) {
-      if (_seenMessageIds.contains(id)) return false;
-      _seenMessageIds.add(id);
-      while (_seenMessageIds.length > 512) {
-        _seenMessageIds.remove(_seenMessageIds.first);
-      }
-    }
-    if (message.at > _lastSeenAt) {
-      _lastSeenAt = message.at;
-      unawaited(ChatTttConfig.instance.setLastSeenMessageAt(_lastSeenAt));
+    if (id != null && id.isNotEmpty) return id;
+    return '${message.from}:${message.type}:${message.at}:${message.text ?? ''}:'
+        '${message.imageKey ?? ''}:${message.audioKey ?? ''}';
+  }
+
+  /// 记录消息 key 防止重复投递；返回 false 表示已经接收过。
+  bool _markSeen(ChatTttServerMessage message) {
+    final key = _messageKey(message);
+    if (!_seenMessageIds.add(key)) return false;
+    while (_seenMessageIds.length > 512) {
+      _seenMessageIds.remove(_seenMessageIds.first);
     }
     return true;
+  }
+
+  void _advanceWatermark(int at) {
+    if (at <= _lastSeenAt) return;
+    _lastSeenAt = at;
+    unawaited(ChatTttConfig.instance.setLastSeenMessageAt(_lastSeenAt));
+  }
+
+  /// 后台主动推送的消息已完成本地持久化：推进已交付水位。
+  void confirmUnpromptedDelivered(ChatTttServerMessage message) {
+    _retryMessageKeys.remove(_messageKey(message));
+    _advanceWatermark(message.at);
+  }
+
+  /// 后台主动推送的消息处理失败：撤销去重标记并保留 key，等待重连补收重试。
+  void rejectUnpromptedDelivered(ChatTttServerMessage message) {
+    final key = _messageKey(message);
+    _seenMessageIds.remove(key);
+    _retryMessageKeys.add(key);
+    while (_retryMessageKeys.length > 512) {
+      _retryMessageKeys.remove(_retryMessageKeys.first);
+    }
   }
 
   /// 取出最早的仍在等待的 waiter，顺带清掉已取消 / 已完成的条目。
@@ -365,6 +399,9 @@ class ChatTttService {
     if (message.isFromUser) return;
     final waiter = _takeWaiter();
     if (waiter != null) {
+      // 已交给等待中的请求：沿用原有语义，立即推进水位。
+      _retryMessageKeys.remove(_messageKey(message));
+      _advanceWatermark(message.at);
       waiter.complete(message);
       return;
     }
@@ -372,9 +409,30 @@ class ChatTttService {
   }
 
   void _emitUnprompted(ChatTttServerMessage message) {
-    if (!_unpromptedController.isClosed) {
-      _unpromptedController.add(message);
+    final controller = _unpromptedController;
+    if (controller.isClosed) return;
+    // 页面尚未订阅（冷启动）或 backlog 正在排空时先暂存，保证不丢且顺序不乱。
+    if (!controller.hasListener || _unpromptedBacklog.isNotEmpty) {
+      _unpromptedBacklog.add(message);
+      _scheduleUnpromptedBacklogFlush();
+      return;
     }
+    controller.add(message);
+  }
+
+  void _scheduleUnpromptedBacklogFlush() {
+    if (_unpromptedFlushScheduled || _unpromptedBacklog.isEmpty) return;
+    _unpromptedFlushScheduled = true;
+    scheduleMicrotask(() {
+      _unpromptedFlushScheduled = false;
+      final controller = _unpromptedController;
+      if (controller.isClosed || !controller.hasListener) return;
+      final pending = List<ChatTttServerMessage>.of(_unpromptedBacklog);
+      _unpromptedBacklog.clear();
+      for (final message in pending) {
+        controller.add(message);
+      }
+    });
   }
 
   void _emitConnection(bool value) {
@@ -390,6 +448,8 @@ class ChatTttService {
     _connectWaiter = null;
     _joinWaiter = null;
     _unclaimedError = null;
+    _unpromptedBacklog.clear();
+    _retryMessageKeys.clear();
     if (socket == null) return;
     socket.offAny();
     socket.destroy();

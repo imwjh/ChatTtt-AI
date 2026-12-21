@@ -25,6 +25,7 @@ import '../../chat/widgets/quote_interaction_scope.dart';
 import '../../../core/models/quote_ref.dart';
 import '../../../core/services/chat/chat_service.dart';
 import '../../../core/chatttt/chatttt_service.dart';
+import '../../../core/services/logging/flutter_logger.dart';
 import '../../../core/models/message_part.dart';
 import '../../../core/utils/multimodal_input_utils.dart';
 import 'dart:async';
@@ -191,6 +192,7 @@ class _HomePageState extends State<HomePage>
   double _lastViewInsetBottom = 0;
   StreamSubscription<String>? _processTextSub;
   StreamSubscription<ChatTttServerMessage>? _chatTttUnpromptedSub;
+  Future<void> _chatTttUnpromptedQueue = Future<void>.value();
   IncomingShareService? _incomingShares;
   late final Future<void> _chatReady;
   bool _readingIncomingShares = false;
@@ -527,11 +529,6 @@ class _HomePageState extends State<HomePage>
         showChatTttServerSetupDialog(context);
       }
     });
-    // 后台主动发来/上一轮结束后才到的回复，直接落到当前会话里展示。
-    _chatTttUnpromptedSub = ChatTttService.instance.unpromptedMessages.listen(
-      _appendUnpromptedChatTttMessage,
-    );
-
     _controller = HomePageController(
       context: context,
       vsync: this,
@@ -541,6 +538,11 @@ class _HomePageState extends State<HomePage>
       inputController: _inputController,
       mediaController: _mediaController,
       scrollController: _scrollController,
+    );
+
+    // 后台主动发来/上一轮结束后才到的回复，直接落到当前会话里展示。
+    _chatTttUnpromptedSub = ChatTttService.instance.unpromptedMessages.listen(
+      _handleChatTttUnpromptedMessage,
     );
 
     _find = ConversationFindController(
@@ -616,39 +618,91 @@ class _HomePageState extends State<HomePage>
     _controller.onDidPopNext();
   }
 
+  void _handleChatTttUnpromptedMessage(ChatTttServerMessage message) {
+    // 严格按到达顺序串行处理，避免图片落文件与文字并发导致乱序或标题竞争。
+    _chatTttUnpromptedQueue = _chatTttUnpromptedQueue.then((_) async {
+      try {
+        await _appendUnpromptedChatTttMessage(message);
+        ChatTttService.instance.confirmUnpromptedDelivered(message);
+      } catch (error, stackTrace) {
+        ChatTttService.instance.rejectUnpromptedDelivered(message);
+        FlutterLogger.log(
+          '[ChatTtt] Failed to persist pushed message '
+          '${message.id ?? message.at}: $error\n$stackTrace',
+        );
+      }
+    });
+  }
+
   Future<void> _appendUnpromptedChatTttMessage(
     ChatTttServerMessage message,
   ) async {
     await _chatReady;
-    if (!mounted) return;
+    if (!mounted) throw StateError('home_unmounted');
     // 只有当前会话仍在用 ChatTtt 时才追加，避免切换到别的供应商后
     // 后台回复被塞进无关会话。
     if (context.read<SettingsProvider>().currentModelProvider !=
         ChatTttConfig.providerKey) {
-      return;
+      throw StateError('chatttt_provider_inactive');
     }
-    // 冷启动补收时可能还没有任何会话，先确保有一个可写入的草稿会话。
+    // 冷启动补收时可能还没有任何会话，先确保有一个可写入的草稿会话，
+    // 并把它接入当前 UI，避免消息落进看不见的会话。
     final conversationId = await ensureConversationId(
       context,
       conversationId: _controller.currentConversation?.id,
       assistantId: _controller.currentConversation?.assistantId,
     );
-    if (conversationId == null || !mounted) return;
+    if (conversationId == null || !mounted) {
+      throw StateError('conversation_unavailable');
+    }
+    if (_controller.currentConversation?.id != conversationId) {
+      final conversation = context.read<ChatService>().getConversation(
+        conversationId,
+      );
+      if (conversation == null || !mounted) {
+        throw StateError('conversation_unavailable');
+      }
+      _controller.chatController.setDraftConversation(conversation);
+    }
     final chat = context.read<ChatService>();
     final parts = await _chatTttMessageParts(message);
-    if (parts.isEmpty || !mounted) return;
+    if (parts.isEmpty) {
+      // 空内容不可恢复，记录后视为已消费，避免每次重连都重复投递。
+      FlutterLogger.log(
+        '[ChatTtt] Dropped empty pushed message ${message.id ?? message.at}',
+      );
+      return;
+    }
+    if (!mounted) throw StateError('home_unmounted');
     final titleText = message.type == 'image'
         ? (AppLocalizations.of(context)?.chatMessageWidgetImages ?? '')
         : (message.text ?? '');
-    await chat.addMessage(
+    final added = await chat.addMessage(
       conversationId: conversationId,
       role: 'assistant',
       parts: parts,
       modelId: ChatTttConfig.instance.modelId,
       providerId: ChatTttConfig.providerKey,
     );
-    await chat.updateTitleFromMessageText(conversationId, titleText);
-    if (mounted) _controller.forceScrollToBottomSoon();
+    // 已成功落库：后续展示/标题失败不能回滚重试，否则重连补收会重复落库。
+    try {
+      if (!mounted) return;
+      if (_controller.currentConversation?.id == conversationId) {
+        final published = await _controller.publishChatTttMessage(added);
+        if (!published &&
+            mounted &&
+            _controller.currentConversation?.id == conversationId) {
+          _controller.notifyExternalMessagePublished();
+        }
+        if (mounted) _controller.forceScrollToBottomSoon();
+      }
+      await chat.updateTitleFromMessageText(conversationId, titleText);
+    } catch (error, stackTrace) {
+      FlutterLogger.log(
+        '[ChatTtt] Published message but UI update failed '
+        '${message.id ?? message.at}: $error\n$stackTrace',
+      );
+    }
   }
 
   Future<List<MessagePart>> _chatTttMessageParts(

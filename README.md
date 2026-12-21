@@ -55,7 +55,7 @@
 除了网页版，仓库内还包含一个 **Flutter Android 客户端**，连接同一个 Socket.io 后台，手机和网页可以同时在线、互发消息。
 
 - 源码目录：`android-app/`
-- 安装包：`android-app/dist/`（当前为 `ChatTtt-2.3.0-universal.apk`）
+- 安装包：`android-app/dist/`（当前为 `ChatTtt-2.3.1-universal.apk`）
 - 系统要求：Android 7.0+（minSdk 24），支持 arm64-v8a / armeabi-v7a / x86_64
 - 应用名 / 包名：`ChatTtt` / `com.imwjh.chatttt`
 - 开源协议：AGPL-3.0（基于 Kelivo 修改，详见下方「开源来源与致谢」）

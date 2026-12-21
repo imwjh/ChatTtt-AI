@@ -3868,6 +3868,24 @@ class HomePageController extends ChangeNotifier {
         postSwitchDelay: _postSwitchScrollDelay,
       );
 
+  /// 将已落库的后台推送消息发布到当前会话窗口并通知页面重建。
+  Future<bool> publishChatTttMessage(ChatMessage message) async {
+    if (_chatController.currentConversation?.id != message.conversationId) {
+      return false;
+    }
+    final published = await _chatController.appendPersistedTailMessages([
+      message,
+    ]);
+    if (!published) return false;
+    notifyListeners();
+    return true;
+  }
+
+  /// 消息已落库但窗口追加快照未命中时，至少触发一次页面刷新。
+  void notifyExternalMessagePublished() {
+    notifyListeners();
+  }
+
   Future<bool> loadMoreBefore() {
     _warmupSerial++;
     return _viewModel.loadMoreBefore();

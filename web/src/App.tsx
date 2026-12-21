@@ -1,10 +1,11 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { io, type Socket } from "socket.io-client";
 import {
   AssistantRuntimeProvider,
   useAui,
   useLocalRuntime,
   useRemoteThreadListRuntime,
+  type AssistantRuntime,
   type ChatModelAdapter,
 } from "@assistant-ui/react";
 import { createLocalStorageAdapter } from "@assistant-ui/core/react";
@@ -65,6 +66,8 @@ function getVisitorSessionId(): string {
 
 /** 最后收到的助手消息时间（用于识别断线期间漏掉的后台回复） */
 const LAST_ASSISTANT_AT_KEY = "chattt:last-assistant-at";
+/** 当前打开的会话 remoteId，刷新后自动恢复，避免刷新后丢失当前对话视图 */
+const ACTIVE_THREAD_KEY = "chattt:active-thread";
 
 type ServerMsg = {
   id?: string;
@@ -80,21 +83,306 @@ type ServerMsg = {
   at: number;
 };
 
-/** 把服务器消息转成本地线程存储的 content parts */
+/** 消息唯一 key：优先服务端 id，缺失时退回时间戳 */
+function serverMsgKey(m: ServerMsg): string {
+  return m.id && m.id.length > 0 ? m.id : String(m.at);
+}
+
+function readLastAssistantAt(): number {
+  return Number(localStorage.getItem(LAST_ASSISTANT_AT_KEY) ?? 0);
+}
+
+/** 单向推进水位，避免较早的消息把已记录的时间戳写小 */
+function setLastAssistantAt(at: number): void {
+  if (!Number.isFinite(at) || at <= 0) return;
+  if (at > readLastAssistantAt()) {
+    localStorage.setItem(LAST_ASSISTANT_AT_KEY, String(at));
+  }
+}
+
+function readRestorableThreadId(): string | undefined {
+  try {
+    const id = localStorage.getItem(ACTIVE_THREAD_KEY);
+    if (!id) return undefined;
+    const threads: Array<{ remoteId?: string; status?: string }> = JSON.parse(
+      localStorage.getItem("chattt:threads") ?? "[]",
+    );
+    if (
+      threads.some(
+        (thread) => thread.remoteId === id && thread.status !== "archived",
+      )
+    ) {
+      return id;
+    }
+  } catch {
+    /* 本地存储损坏时退回新建会话 */
+  }
+  localStorage.removeItem(ACTIVE_THREAD_KEY);
+  return undefined;
+}
+
+/** 本地存储消息是否对应某条服务端消息（兼容旧版 srv-<id> 与新版 metadata） */
+function messageHasServerKey(message: unknown, key: string): boolean {
+  if (!message || typeof message !== "object") return false;
+  const record = message as {
+    id?: unknown;
+    metadata?: { custom?: Record<string, unknown> };
+  };
+  return (
+    record.id === `srv-${key}` || record.metadata?.custom?.chatttMsgKey === key
+  );
+}
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function repositoryContainsServerKey(remoteId: string, key: string): boolean {
+  try {
+    const raw = localStorage.getItem(`chattt:messages:${remoteId}`);
+    if (!raw) return false;
+    const repo = JSON.parse(raw) as {
+      messages?: Array<{ message?: unknown }>;
+    };
+    return (repo.messages ?? []).some((item) =>
+      messageHasServerKey(item?.message, key),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function repositoryContainsMessageId(
+  remoteId: string,
+  messageId: string,
+): boolean {
+  try {
+    const raw = localStorage.getItem(`chattt:messages:${remoteId}`);
+    if (!raw) return false;
+    const repo = JSON.parse(raw) as {
+      messages?: Array<{ message?: { id?: unknown } }>;
+    };
+    return (repo.messages ?? []).some(
+      (item) => item?.message?.id === messageId,
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function waitForStoredServerKey(
+  remoteId: string,
+  key: string,
+  timeoutMs = 2000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (repositoryContainsServerKey(remoteId, key)) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(20);
+  }
+}
+
+function findStoredThreadForServerKey(key: string): string | null {
+  try {
+    const threads: Array<{ remoteId?: string }> = JSON.parse(
+      localStorage.getItem("chattt:threads") ?? "[]",
+    );
+    for (const thread of threads) {
+      if (!thread.remoteId) continue;
+      if (repositoryContainsServerKey(thread.remoteId, key)) {
+        return thread.remoteId;
+      }
+    }
+  } catch {
+    /* 忽略损坏的本地存储 */
+  }
+  return null;
+}
+
+/** 把服务器消息转成本地线程存储的 content parts（兜底落库用） */
 function serverMsgToContent(m: ServerMsg): Array<Record<string, unknown>> {
   if (m.type === "image") {
-    return [{ type: "image", image: m.imageUrl ?? `idb://${m.audioKey}` }];
+    return [
+      {
+        type: "image",
+        image: m.imageUrl ?? (m.imageKey ? `idb://${m.imageKey}` : ""),
+      },
+    ];
   }
   if (m.type === "audio") {
     return [
       {
         type: "data",
         name: "voice-message",
-        data: { ref: m.imageUrl ?? `idb://${m.audioKey}`, duration: m.duration ?? 0 },
+        data: {
+          ref: m.imageUrl ?? (m.audioKey ? `idb://${m.audioKey}` : ""),
+          duration: m.duration ?? 0,
+        },
       },
     ];
   }
   return [{ type: "text", text: m.text ?? "" }];
+}
+
+type PushedContent = ReadonlyArray<
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image"; readonly image: string }
+  | {
+      readonly type: "data";
+      readonly name: "voice-message";
+      readonly data: { readonly ref: string; readonly duration: number };
+    }
+>;
+
+/** 准备可立即渲染的推送消息内容：媒体先落本端 IndexedDB，再转成展示引用 */
+async function preparePushedContent(
+  m: ServerMsg,
+): Promise<PushedContent | null> {
+  if (m.type === "image") {
+    if (m.imageKey && m.imageData) {
+      try {
+        await putImage(m.imageKey, dataUriToBlob(m.imageData));
+      } catch {
+        /* IndexedDB 写入失败时仍尝试使用原引用 */
+      }
+    }
+    const ref = m.imageKey ? `idb://${m.imageKey}` : (m.imageUrl ?? "");
+    let displayUrl = "";
+    if (ref) {
+      if (isIdbRef(ref)) {
+        try {
+          displayUrl = await resolveImageUrl(ref);
+        } catch {
+          /* 解析失败时退回 dataURI */
+        }
+      } else {
+        displayUrl = ref;
+      }
+    }
+    if (!displayUrl && m.imageData) displayUrl = m.imageData;
+    if (!displayUrl) return null;
+    return [{ type: "image", image: displayUrl }];
+  }
+  if (m.type === "audio") {
+    if (m.audioKey && m.audioData) {
+      try {
+        await putImage(m.audioKey, dataUriToBlob(m.audioData));
+      } catch {
+        /* 忽略写入失败，保持消息其余部分可显示 */
+      }
+    }
+    const ref = m.audioKey ? `idb://${m.audioKey}` : (m.imageUrl ?? "");
+    return [
+      {
+        type: "data",
+        name: "voice-message",
+        data: { ref, duration: m.duration ?? 0 },
+      },
+    ];
+  }
+  const text = m.text ?? "";
+  return text.trim() ? [{ type: "text", text }] : null;
+}
+
+async function waitForThreadReady(
+  thread: AssistantRuntime["thread"],
+  timeoutMs = 5000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (thread.getState().isLoading && Date.now() < deadline) {
+    await sleep(20);
+  }
+}
+
+/**
+ * 等待当前会话的进行中回复彻底结束并写入历史。
+ * 若在流式回复期间插入一条新消息，runtime 会把新消息挂到尚未落库的
+ * 流式消息后面，流式消息结束时再写入会导致 localStorage 里父子顺序错乱、
+ * 刷新后新消息丢失，因此必须先等本轮生成收尾。
+ */
+async function waitForThreadSettled(
+  runtime: AssistantRuntime,
+  timeoutMs = 120000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = runtime.thread.getState();
+    if (!state.isRunning) {
+      const last = state.messages.at(-1);
+      const remoteId = runtime.threads.mainItem.getState().remoteId;
+      if (
+        !last ||
+        !remoteId ||
+        repositoryContainsMessageId(remoteId, last.id)
+      ) {
+        return;
+      }
+    }
+    await sleep(30);
+  }
+}
+
+/**
+ * 把后台推送消息实时追加到当前会话并等待持久化完成。
+ * 成功返回 true；返回 false 时由调用方走本地存储合并 + reload 兜底。
+ */
+async function appendPushedToCurrentThread(
+  runtime: AssistantRuntime,
+  m: ServerMsg,
+): Promise<boolean> {
+  const key = serverMsgKey(m);
+  try {
+    await runtime.threads.getLoadThreadsPromise();
+    await waitForThreadReady(runtime.thread);
+    await waitForThreadSettled(runtime);
+    const thread = runtime.thread;
+    const existing = thread
+      .getState()
+      .messages.some((message) => messageHasServerKey(message, key));
+    let remoteId: string | undefined =
+      runtime.threads.mainItem.getState().remoteId;
+    if (existing) {
+      if (!remoteId) {
+        ({ remoteId } = await runtime.threads.mainItem.initialize());
+      }
+      return remoteId
+        ? await waitForStoredServerKey(remoteId, key, 1000)
+        : false;
+    }
+
+    const content = await preparePushedContent(m);
+    if (!content || content.length === 0) {
+      // 无可展示内容的坏消息视为已消费，避免每次重连反复补收
+      return true;
+    }
+
+    const wasEmpty = thread.getState().messages.length === 0;
+    ({ remoteId } = await runtime.threads.mainItem.initialize());
+    if (!remoteId) return false;
+
+    thread.append({
+      role: "assistant",
+      content,
+      createdAt: new Date(m.at),
+      startRun: false,
+      metadata: { custom: { chatttMsgKey: key } },
+    });
+
+    const persisted = await waitForStoredServerKey(remoteId, key);
+    if (!persisted) return false;
+
+    if (wasEmpty) {
+      try {
+        await runtime.threads.mainItem.rename("来自后台的消息…");
+      } catch {
+        /* 标题只是锦上添花，失败不影响消息展示 */
+      }
+    }
+    return true;
+  } catch (error) {
+    console.error("[ChatTtt] 实时追加推送消息失败", error);
+    return false;
+  }
 }
 
 /** 把漏掉的后台回复合并进本地会话存储；返回目标会话 remoteId（失败返回 null） */
@@ -138,12 +426,20 @@ function mergeMissedReplies(missed: ServerMsg[]): string | null {
     const repo = JSON.parse(localStorage.getItem(key) ?? "{}");
     const list: { parentId: string | null; message: Record<string, unknown> }[] =
       repo.messages ?? [];
-    // 按生成 id 去重：同一条服务器消息只落一次
+    // 按服务端消息 key 去重：同一条服务器消息只落一次（兼容旧版 srv-id）
     const existingIds = new Set(list.map((x) => String(x.message.id)));
     let added = false;
     for (const m of missed) {
-      const id = `srv-${m.id ?? m.at}`;
-      if (existingIds.has(id)) continue;
+      const serverKey = serverMsgKey(m);
+      if (
+        list.some((item) =>
+          messageHasServerKey(item.message, serverKey),
+        ) ||
+        existingIds.has(`srv-${serverKey}`)
+      ) {
+        continue;
+      }
+      const id = `srv-${serverKey}`;
       list.push({
         parentId: list.length ? (list[list.length - 1].message.id as string) : null,
         message: {
@@ -154,7 +450,7 @@ function mergeMissedReplies(missed: ServerMsg[]): string | null {
           // assistant 消息必须带 status 才会被存储适配器解析
           status: { type: "complete", reason: "stop" },
           attachments: [],
-          metadata: { custom: {} },
+          metadata: { custom: { chatttMsgKey: serverKey } },
         },
       });
       existingIds.add(id);
@@ -174,7 +470,10 @@ function mergeMissedReplies(missed: ServerMsg[]): string | null {
  * 模型适配器：把用户发出的消息经 Socket.io 转给后台真人；
  * 真人的回复通过 socket 事件回流，以流式形式追加到当前运行。
  */
-const createSocketAdapter = (getSocket: () => Socket | null): ChatModelAdapter => ({
+const createSocketAdapter = (
+  getSocket: () => Socket | null,
+  consumedKeys: Set<string>,
+): ChatModelAdapter => ({
   async *run({ messages, abortSignal }) {
     const socket = getSocket();
     const last = messages[messages.length - 1];
@@ -264,8 +563,14 @@ const createSocketAdapter = (getSocket: () => Socket | null): ChatModelAdapter =
     >((resolve) => {
         const onMessage = (payload: { message: ServerMsg & { at?: number } }) => {
           if (payload.message.from !== "assistant") return;
+          // 同步标记已由等待回复的请求认领，全局兜底队列据此跳过，避免双写
+          consumedKeys.add(serverMsgKey(payload.message));
+          if (consumedKeys.size > 512) {
+            const oldest = consumedKeys.values().next().value;
+            if (oldest !== undefined) consumedKeys.delete(oldest);
+          }
           if (payload.message.at) {
-            localStorage.setItem(LAST_ASSISTANT_AT_KEY, String(payload.message.at));
+            setLastAssistantAt(payload.message.at);
           }
           cleanup();
           resolve(payload.message);
@@ -381,108 +686,27 @@ function useAppRuntime() {
   if (!socketRef.current) {
     socketRef.current = io("/", { autoConnect: true });
   }
+  const [consumedKeys] = useState<Set<string>>(() => new Set());
   const adapterRef = useRef<ChatModelAdapter>(
-    createSocketAdapter(() => socketRef.current),
+    createSocketAdapter(() => socketRef.current, consumedKeys),
   );
-
-  useEffect(() => {
-    const socket = socketRef.current;
-    if (!socket) return;
-    socket.emit("visitor:join", { sessionId: getVisitorSessionId() });
-
-    // 断线重连后：用服务器返回的历史补齐漏掉的后台回复
-    const onJoined = ({ messages: history }: { messages: ServerMsg[] }) => {
-      const lastAt = Number(localStorage.getItem(LAST_ASSISTANT_AT_KEY) ?? 0);
-      const missed = history.filter(
-        (m) => m.from === "assistant" && m.at > lastAt,
-      );
-      if (missed.length) {
-        // 图片/语音本体先落 IndexedDB（消息里只有 idb:// 引用）
-        void Promise.all(
-          missed
-            .map((m) => {
-              if (m.imageKey && m.imageData)
-                return putImage(m.imageKey, dataUriToBlob(m.imageData));
-              if (m.audioKey && m.audioData)
-                return putImage(m.audioKey, dataUriToBlob(m.audioData));
-              return undefined;
-            })
-            .filter(Boolean),
-        ).then(() => {
-          const targetId = mergeMissedReplies(missed);
-          if (targetId) {
-            localStorage.setItem(
-              LAST_ASSISTANT_AT_KEY,
-              String(Math.max(...missed.map((m) => m.at))),
-            );
-            // reload 后自动恢复到收到消息的会话
-            sessionStorage.setItem("chattt:reopen-thread", targetId);
-            window.location.reload();
-          } else {
-            const latestAssistant = history
-              .filter((m) => m.from === "assistant")
-              .at(-1);
-            if (latestAssistant && latestAssistant.at > lastAt) {
-              localStorage.setItem(
-                LAST_ASSISTANT_AT_KEY,
-                String(latestAssistant.at),
-              );
-            }
-          }
-        });
-      } else {
-        const latestAssistant = history.filter((m) => m.from === "assistant").at(-1);
-        if (latestAssistant && latestAssistant.at > lastAt) {
-          localStorage.setItem(LAST_ASSISTANT_AT_KEY, String(latestAssistant.at));
-        }
-      }
-    };
-    socket.on("visitor:joined", onJoined);
-
-    // 全局兜底：后台主动推送的消息（当前没有会话运行在等待回复）
-    // 延迟 300ms 检查：若已被正在运行的对话消费（水位线更新）则跳过，否则落库并刷新
-    const onPushed = (payload: { message: ServerMsg }) => {
-      const m = payload.message;
-      if (m.from !== "assistant") return;
-      if (!m.at || m.at <= Number(localStorage.getItem(LAST_ASSISTANT_AT_KEY) ?? 0))
-        return;
-      window.setTimeout(async () => {
-        if (m.at <= Number(localStorage.getItem(LAST_ASSISTANT_AT_KEY) ?? 0)) return;
-        // 图片/语音本体先落 IndexedDB
-        if (m.imageKey && m.imageData) {
-          await putImage(m.imageKey, dataUriToBlob(m.imageData));
-        }
-        if (m.audioKey && m.audioData) {
-          await putImage(m.audioKey, dataUriToBlob(m.audioData));
-        }
-        const targetId = mergeMissedReplies([m]);
-        if (targetId) {
-          localStorage.setItem(LAST_ASSISTANT_AT_KEY, String(m.at));
-          // reload 后自动恢复到该会话
-          sessionStorage.setItem("chattt:reopen-thread", targetId);
-          window.location.reload();
-        }
-      }, 300);
-    };
-    socket.on("visitor:new-message", onPushed);
-
-    // 发消息时通知后台"正在输入"
-    const onConnect = () => {
-      socket.emit("visitor:join", { sessionId: getVisitorSessionId() });
-    };
-    socket.on("connect", onConnect);
-    return () => {
-      socket.off("connect", onConnect);
-      socket.off("visitor:joined", onJoined);
-      socket.off("visitor:new-message", onPushed);
-    };
-  }, []);
+  const [initialThreadId] = useState<string | undefined>(() =>
+    readRestorableThreadId(),
+  );
 
   // 外层：本地持久化会话列表（新建/重命名/删除/切换，刷新不丢）
   // 内层：本地运行时（Socket 回复 + 语音 + 图片附件），自动继承外层的历史存储
-  return useRemoteThreadListRuntime({
+  const runtime = useRemoteThreadListRuntime({
     adapter: storageAdapter,
     allowNesting: true,
+    initialThreadId,
+    onThreadIdChange: (threadId) => {
+      if (threadId) {
+        localStorage.setItem(ACTIVE_THREAD_KEY, threadId);
+      } else {
+        localStorage.removeItem(ACTIVE_THREAD_KEY);
+      }
+    },
     runtimeHook: function RuntimeHook() {
       return useLocalRuntime(adapterRef.current, {
         adapters: {
@@ -491,6 +715,93 @@ function useAppRuntime() {
       });
     },
   });
+
+  useEffect(() => {
+    const socket = socketRef.current;
+    if (!socket) return;
+
+    let disposed = false;
+    let pushQueue: Promise<void> = Promise.resolve();
+
+    const ingest = async (message: ServerMsg) => {
+      if (disposed) return;
+      const ok = await appendPushedToCurrentThread(runtime, message);
+      if (disposed) return;
+      if (ok) {
+        setLastAssistantAt(message.at);
+        return;
+      }
+      // 实时追加失败时，沿用本地存储合并 + 整页 reload 兜底，保证消息最终可见
+      const targetId = mergeMissedReplies([message]);
+      if (targetId) {
+        setLastAssistantAt(message.at);
+        sessionStorage.setItem("chattt:reopen-thread", targetId);
+        window.location.reload();
+        return;
+      }
+      if (findStoredThreadForServerKey(serverMsgKey(message))) {
+        setLastAssistantAt(message.at);
+        return;
+      }
+      console.error("[ChatTtt] 推送消息处理失败", message.id ?? message.at);
+    };
+
+    const enqueue = (message: ServerMsg) => {
+      const key = serverMsgKey(message);
+      pushQueue = pushQueue
+        .then(async () => {
+          if (disposed) return;
+          // 正在等待回复的请求已同步认领这条消息，跳过全局追加避免重复
+          if (consumedKeys.delete(key)) return;
+          await ingest(message);
+        })
+        .catch((error) => {
+          console.error("[ChatTtt] 推送消息队列异常", error);
+        });
+    };
+
+    socket.emit("visitor:join", { sessionId: getVisitorSessionId() });
+
+    // 断线重连/冷启动后：用服务器返回的历史补齐漏掉的后台回复
+    const onJoined = ({ messages: history }: { messages?: ServerMsg[] }) => {
+      if (!Array.isArray(history)) return;
+      const lastAt = readLastAssistantAt();
+      const missed = history
+        .filter(
+          (m) =>
+            m &&
+            m.from === "assistant" &&
+            typeof m.at === "number" &&
+            m.at > lastAt,
+        )
+        .sort((a, b) => a.at - b.at);
+      for (const message of missed) enqueue(message);
+    };
+    socket.on("visitor:joined", onJoined);
+
+    // 全局兜底：后台主动推送的消息（当前没有会话运行在等待回复）
+    const onPushed = (payload: { message?: ServerMsg }) => {
+      const message = payload?.message;
+      if (!message || message.from !== "assistant") return;
+      enqueue(message);
+    };
+    socket.on("visitor:new-message", onPushed);
+
+    // 发消息时通知后台"正在输入"
+    const onConnect = () => {
+      socket.emit("visitor:join", { sessionId: getVisitorSessionId() });
+    };
+    socket.on("connect", onConnect);
+
+    return () => {
+      disposed = true;
+      socket.off("connect", onConnect);
+      socket.off("visitor:joined", onJoined);
+      socket.off("visitor:new-message", onPushed);
+    };
+  }, [runtime, consumedKeys]);
+
+  return runtime;
 }
 
 /** 刷新后自动恢复到收到消息的会话（配合 sessionStorage 标记） */

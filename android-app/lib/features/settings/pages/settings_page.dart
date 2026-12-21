@@ -106,7 +106,7 @@ class _SettingsPageState extends State<SettingsPage> {
               IosNavRow(
                 icon: Icons.system_update_alt_rounded,
                 label: l10n.chattttCheckUpdate,
-                detailText: '2.3.0',
+                detailText: '2.3.1',
                 onTap: _checkForUpdates,
               ),
             ],
@@ -139,7 +139,7 @@ class _SettingsPageState extends State<SettingsPage> {
               IosNavRow(
                 icon: Icons.info_outline,
                 label: 'ChatTtt',
-                subtitle: '2.3.0',
+                subtitle: '2.3.1',
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute<void>(builder: (_) => const AboutPage()),
                 ),

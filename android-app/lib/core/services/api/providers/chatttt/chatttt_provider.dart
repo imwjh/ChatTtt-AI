@@ -41,6 +41,7 @@ class ChatTttProvider {
     // 发送后立刻到达，顺序反了就会丢错误并一直卡在等待回复。
     service.clearUnclaimedError();
     final waiter = service.waitForReply();
+    late ChatTttServerMessage reply;
     try {
       // 语音与图片在后端都是独立消息（与网页端一致）：先语音，再图片，最后文本。
       for (final audio in audios) {
@@ -56,27 +57,26 @@ class ChatTttProvider {
       if (text != null && text.isNotEmpty) {
         service.sendText(text);
       }
-    } catch (_) {
-      waiter.cancel();
-      rethrow;
-    }
 
-    // 等待回复期间轮询取消状态：用户点停止时立刻摘除等待者，
-    // 否则这一轮的 waiter 会吞掉后台下一条回复。
-    late ChatTttServerMessage reply;
-    while (true) {
-      if (isCancelled?.call() ?? false) {
-        waiter.cancel();
-        return;
+      // 等待回复期间轮询取消状态：用户点停止时立刻摘除等待者，
+      // 否则这一轮的 waiter 会吞掉后台下一条回复。
+      while (true) {
+        if (isCancelled?.call() ?? false) {
+          return;
+        }
+        try {
+          reply = await waiter.future.timeout(
+            const Duration(milliseconds: 120),
+          );
+          break;
+        } on TimeoutException {
+          continue;
+        }
       }
-      try {
-        reply = await waiter.future.timeout(const Duration(milliseconds: 120));
-        break;
-      } on TimeoutException {
-        continue;
-      }
+    } finally {
+      // 无论正常收到回复、异常还是被取消，都确保不会残留仍活跃的 waiter。
+      waiter.cancel();
     }
-    waiter.cancel();
 
     final id = 'chatttt-${reply.id ?? reply.at}';
     switch (reply.type) {
