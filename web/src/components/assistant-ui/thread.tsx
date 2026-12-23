@@ -8,6 +8,7 @@ import {
 import { Image } from "@/components/assistant-ui/image";
 import { TooltipIconButton } from "@/components/assistant-ui/tooltip-icon-button";
 import { Button } from "@/components/ui/button";
+import { useAllowAutoFocus } from "@/hooks/use-allow-autofocus";
 import { cn } from "@/lib/utils";
 import {
   isIdbRef,
@@ -457,6 +458,7 @@ const VoiceBubble: DataMessagePartComponent<"voice-message"> = ({ data }) => {
 };
 
 const Composer: FC = () => {
+  const allowAutoFocus = useAllowAutoFocus();
   return (
     <ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
       <ComposerPrimitive.AttachmentDropzone asChild>
@@ -469,7 +471,7 @@ const Composer: FC = () => {
             placeholder="输入消息…"
             className="aui-composer-input caret-primary placeholder:text-muted-foreground/60 max-h-48 min-h-10 w-full resize-none bg-transparent px-2.5 py-1 text-base leading-6 outline-none"
             rows={1}
-            autoFocus
+            autoFocus={allowAutoFocus}
             enterKeyHint="send"
             aria-label="消息输入框"
           />

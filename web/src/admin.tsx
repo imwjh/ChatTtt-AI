@@ -17,6 +17,7 @@ import {
   SidebarInset,
   SidebarProvider,
 } from "@/components/ui/sidebar";
+import { useAllowAutoFocus } from "@/hooks/use-allow-autofocus";
 import { useAppViewport } from "@/hooks/use-app-viewport";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { cn } from "@/lib/utils";
@@ -134,6 +135,7 @@ function loadSessionSummaries(): SessionSummary[] {
 
 export default function AdminApp() {
   useAppViewport();
+  const allowAutoFocus = useAllowAutoFocus();
   const socketRef = useRef<Socket | null>(null);
   const [authed, setAuthed] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
@@ -645,7 +647,7 @@ export default function AdminApp() {
             placeholder="管理口令"
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
-            autoFocus
+            autoFocus={allowAutoFocus}
           />
           <Button type="submit">进入</Button>
         </form>
