@@ -27,6 +27,7 @@ import {
   type DataMessagePartComponent,
   useAuiState,
   useAui,
+  useThreadViewport,
 } from "@assistant-ui/react";
 import {
   ArrowDownIcon,
@@ -111,6 +112,7 @@ const ThreadRoot: FC<{ isEmpty: boolean }> = ({ isEmpty }) => {
     >
       <ThreadPrimitive.Viewport
         turnAnchor="top"
+        autoScroll
         data-slot="aui_thread-viewport"
         className="relative flex flex-1 flex-col overflow-x-auto overflow-y-scroll scroll-smooth"
       >
@@ -169,14 +171,38 @@ const useHideAssistantActions = () =>
   useContext(ThreadComponentsContext).hideAssistantActions ?? false;
 
 const ThreadScrollToBottom: FC = () => {
+  const messageCount = useAuiState((s) => s.thread.messages.length);
+  const isAtBottom = useThreadViewport((s) => s.isAtBottom);
+  const [prevCount, setPrevCount] = useState(messageCount);
+  const [hasNewMessage, setHasNewMessage] = useState(false);
+
+  // 停在历史位置时来了新消息：在回到底部按钮上亮小红点提醒
+  if (messageCount !== prevCount) {
+    setPrevCount(messageCount);
+    if (!isAtBottom && messageCount > prevCount && !hasNewMessage) {
+      setHasNewMessage(true);
+    }
+  }
+  if (isAtBottom && hasNewMessage) {
+    setHasNewMessage(false);
+  }
+
   return (
     <ThreadPrimitive.ScrollToBottom asChild>
       <TooltipIconButton
-        tooltip="回到底部"
+        tooltip={hasNewMessage ? "有新消息，回到底部" : "回到底部"}
         variant="outline"
         className="aui-thread-scroll-to-bottom dark:border-border dark:bg-background dark:hover:bg-accent absolute -top-12 z-10 self-center rounded-full p-4 disabled:invisible"
       >
-        <ArrowDownIcon />
+        <span className="relative inline-flex">
+          <ArrowDownIcon />
+          {hasNewMessage && (
+            <span
+              aria-label="有新消息"
+              className="animate-unread-flash absolute -top-1.5 -right-1.5 size-2.5 rounded-full bg-red-500 ring-2 ring-background"
+            />
+          )}
+        </span>
       </TooltipIconButton>
     </ThreadPrimitive.ScrollToBottom>
   );
