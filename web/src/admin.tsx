@@ -17,6 +17,7 @@ import {
   SidebarInset,
   SidebarProvider,
 } from "@/components/ui/sidebar";
+import { useAppViewport } from "@/hooks/use-app-viewport";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { cn } from "@/lib/utils";
 import {
@@ -132,6 +133,7 @@ function loadSessionSummaries(): SessionSummary[] {
 }
 
 export default function AdminApp() {
+  useAppViewport();
   const socketRef = useRef<Socket | null>(null);
   const [authed, setAuthed] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
@@ -626,7 +628,7 @@ export default function AdminApp() {
   // ---------- 登录界面 ----------
   if (!authed) {
     return (
-      <div className="bg-background flex h-dvh items-center justify-center">
+      <div className="app-viewport bg-background flex items-center justify-center">
         <form
           className="border-border flex w-80 flex-col gap-3 rounded-2xl border p-6 shadow-sm"
           onSubmit={(e) => {
@@ -654,8 +656,8 @@ export default function AdminApp() {
   // ---------- 主界面 ----------
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <SidebarProvider>
-        <div className="relative flex h-dvh w-full pr-0.5">
+      <SidebarProvider className="min-h-0">
+        <div className="app-viewport flex w-full pr-0.5">
           {/* 窄屏浮层模式：展开时遮罩，点击收起 */}
           {isMobile && !collapsed && (
             <div

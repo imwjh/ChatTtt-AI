@@ -105,9 +105,55 @@
     color-scheme: light;
   }
 
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html,
+  body {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
   body {
     @apply bg-background text-foreground;
     font-optical-sizing: auto;
+  }
+}
+
+/* 应用外壳：始终贴合 visualViewport（软键盘弹出时不遮输入框、不留空隙） */
+.app-viewport {
+  position: fixed;
+  top: var(--app-top, 0px);
+  left: 0;
+  right: 0;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  height: var(--app-height, 100dvh);
+  overflow: hidden;
+}
+
+/* 窄屏/触屏的新会话：欢迎语居中占满剩余空间，输入框固定贴底，
+   避免软键盘弹出后输入框悬在中间、和键盘之间出现大段空白 */
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  .empty-chat-stack {
+    justify-content: flex-start;
+  }
+
+  .empty-chat-welcome {
+    flex: 1 1 0%;
+    justify-content: center;
+    margin-bottom: 0;
+  }
+
+  .empty-chat-footer {
+    position: sticky;
+    bottom: 0;
+    margin-top: auto;
+    border-radius: var(--composer-radius) var(--composer-radius) 0 0;
   }
 }
 

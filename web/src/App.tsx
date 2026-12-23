@@ -14,6 +14,7 @@ import logo from "@/assets/logo.svg";
 import { Thread } from "@/components/assistant-ui/thread";
 import { ThreadListSidebar } from "@/components/assistant-ui/threadlist-sidebar";
 import { UploadImageAttachmentAdapter } from "@/components/assistant-ui/upload-image-adapter";
+import { useAppViewport } from "@/hooks/use-app-viewport";
 import {
   blobToDataUri,
   dataUriToBlob,
@@ -836,8 +837,8 @@ function ChatShell() {
   const [modelId] = [MODELS[0].id];
 
   return (
-    <SidebarProvider>
-      <div className="flex h-dvh w-full pr-0.5">
+    <SidebarProvider className="min-h-0">
+      <div className="app-viewport flex w-full pr-0.5">
         <ThreadListSidebar />
         <SidebarInset>
           <header className="flex h-14 shrink-0 items-center gap-2 border-b px-3">
@@ -855,6 +856,7 @@ function ChatShell() {
 }
 
 export default function App() {
+  useAppViewport();
   const runtime = useAppRuntime();
 
   // 刷新后先应用持久化的主题，避免闪白
